@@ -115,7 +115,7 @@
     },
     {
       "id": "us30_us100_swap",
-      "enabled": true,
+      "enabled": false,
       "label": "US30/US100",
       "source": "variational_v2",
       "quote_size": "size_1k",
