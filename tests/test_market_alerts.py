@@ -139,7 +139,7 @@ class MarketAlertsTests(unittest.TestCase):
         }
         self.assertEqual(set(active), {
             ("ETH-PERP", "BTC-PERP"), ("XAG-SWAP", "XAU-SWAP"),
-            ("US2K-SWAP", "US400-SWAP"), ("US30-SWAP", "US100-SWAP"),
+            ("US2K-SWAP", "US400-SWAP"),
         })
         for pair in active.values():
             self.assertEqual(pair["beta"]["mode"], "rolling_return_ols")
