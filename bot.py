@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from math import isfinite
+from math import isfinite, log
 from statistics import mean, stdev
 from typing import Any
 
@@ -154,25 +154,25 @@ class AlertState:
     def set_history(self, monitor_id: str, values: list[float]) -> None:
         self.data.setdefault("history", {})[monitor_id] = values
 
-    def should_send(self, key: str, cooldown_sec: int) -> bool:
-        last_ts = self.data.setdefault("alerts", {}).get(key)
+    def should_send(self, key: str, cooldown_sec: int, *, simulated: bool = False) -> bool:
+        last_ts = self.data.setdefault("simulated_alerts" if simulated else "alerts", {}).get(key)
         now = time.time()
         if last_ts is None or now - float(last_ts) >= cooldown_sec:
             return True
         return False
 
-    def mark_sent(self, key: str) -> None:
-        self.data.setdefault("alerts", {})[key] = time.time()
+    def mark_sent(self, key: str, *, simulated: bool = False) -> None:
+        self.data.setdefault("simulated_alerts" if simulated else "alerts", {})[key] = time.time()
 
-    def shadow_position(self, monitor_id: str) -> dict[str, Any] | None:
-        pos = self.data.setdefault("shadow_positions", {}).get(monitor_id)
+    def shadow_position(self, monitor_id: str, *, simulated: bool = False) -> dict[str, Any] | None:
+        pos = self.data.setdefault("simulated_positions" if simulated else "shadow_positions", {}).get(monitor_id)
         return dict(pos) if pos else None
 
-    def set_shadow_position(self, monitor_id: str, position: dict[str, Any]) -> None:
-        self.data.setdefault("shadow_positions", {})[monitor_id] = position
+    def set_shadow_position(self, monitor_id: str, position: dict[str, Any], *, simulated: bool = False) -> None:
+        self.data.setdefault("simulated_positions" if simulated else "shadow_positions", {})[monitor_id] = position
 
-    def clear_shadow_position(self, monitor_id: str) -> None:
-        self.data.setdefault("shadow_positions", {}).pop(monitor_id, None)
+    def clear_shadow_position(self, monitor_id: str, *, simulated: bool = False) -> None:
+        self.data.setdefault("simulated_positions" if simulated else "shadow_positions", {}).pop(monitor_id, None)
 
 
 class TelegramNotifier:
@@ -510,7 +510,8 @@ def init_monitors(config: dict[str, Any], state: AlertState,
     monitors = []
     sources = {}
     calendar = SessionCalendar(config.get("sessions"))
-    for item in config["pairs"]:
+    enabled = [item for item in config["pairs"] if item.get("enabled", True)]
+    for item in enabled:
         if "legs" in item and item["source"] == VariationalV2Source.name:
             if item["source"] not in sources:
                 sources[item["source"]] = SOURCES[item["source"]]()
@@ -522,10 +523,8 @@ def init_monitors(config: dict[str, Any], state: AlertState,
                 except MarketDataUnavailable as exc:
                     delay = max(1.0, source.retry_at - time.monotonic())
                     if notifier is not None:
-                        for cfg in config["pairs"]:
-                            if not cfg.get("enabled", True):
-                                continue
-                            position = state.shadow_position(cfg["id"])
+                        for cfg in enabled:
+                            position = state.shadow_position(cfg["id"], simulated=cfg.get("shadow_mode", False))
                             if position:
                                 send_timeout(cfg, position, state, notifier)
                                 if cfg.get("max_holding_hours", 0) > 0:
@@ -535,9 +534,7 @@ def init_monitors(config: dict[str, Any], state: AlertState,
                     logger.warning("Startup market data unavailable: %s; retrying validation in %.1fs", exc, delay)
                     time.sleep(delay)
                     source.begin_cycle()
-    for item in config.get("pairs", []):
-        if not item.get("enabled", True):
-            continue
+    for item in enabled:
         source_name = item["source"]
         if source_name not in SOURCES:
             raise ValueError(f"Unknown source {source_name}. Available: {', '.join(SOURCES)}")
@@ -884,7 +881,12 @@ def send_timeout(cfg: dict[str, Any], position: dict[str, Any], state: AlertStat
     if limit <= 0 or hours < limit:
         return False
     if "legs" in cfg and cfg.get("shadow_mode"):
-        logger.info("SHADOW %s timeout due after %.2f wall-clock hours (limit %g)", cfg["label"], hours, limit)
+        state.clear_shadow_position(cfg["id"], simulated=True)
+        state.mark_sent(entry_cooldown_key(cfg, position["direction"]), simulated=True)
+        logger.info("SHADOW %s CLOSE pair=%s entry_time=%s direction=%s wall_hours=%.6f "
+                    "reason=wall_timeout limit_hours=%g",
+                    cfg["label"], cfg["id"], position["entry_time"], position["direction"], hours, limit)
+        state.save()
         return True
     signal = Signal("CLOSE", "CLOSE_" + position["direction"], "", "")
     if "legs" in cfg:
@@ -1019,8 +1021,9 @@ def pair_summary(cfg, status, ages="N/A", *, position=None):
     cfg["_status"] = status
     if position and any(leg["session"] != "always" for leg in cfg["legs"].values()):
         clock_time = parse_timestamp(position["clock_time"])
+        clock_status = "OPEN" if status == "STALE" else status
         reason = re.sub(r"(\bage=|\bretry in )[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?s\b",
-                        r"\1#s", status)
+                        r"\1#s", clock_status)
         previous = cfg.get("_clock_log")
         if previous is None or previous["reason"] != reason:
             if previous and previous["status"] != "OPEN":
@@ -1030,12 +1033,12 @@ def pair_summary(cfg, status, ages="N/A", *, position=None):
                             clock_time.isoformat(), previous["status"],
                             (clock_time - previous["since"]).total_seconds(),
                             cfg["_calendar"].open_seconds(cfg["legs"], previous["since"], clock_time),
-                            status, position["trading_seconds"])
-            if status != "OPEN":
+                            clock_status, position["trading_seconds"])
+            if clock_status != "OPEN":
                 logger.info("%s CLOCK_PAUSE pair=%s entry_time=%s clock_time=%s reason=%s tracked_seconds=%.3f",
-                            cfg["label"], cfg["id"], position["entry_time"], clock_time.isoformat(), status,
+                            cfg["label"], cfg["id"], position["entry_time"], clock_time.isoformat(), clock_status,
                             position["trading_seconds"])
-            cfg["_clock_log"] = {"reason": reason, "status": status, "since": clock_time}
+            cfg["_clock_log"] = {"reason": reason, "status": clock_status, "since": clock_time}
     else:
         cfg.pop("_clock_log", None)
     bucket = int(utc_now().timestamp() // cfg.get("sample_interval_sec", 600))
@@ -1047,26 +1050,51 @@ def pair_summary(cfg, status, ages="N/A", *, position=None):
                 cfg["_calc"].count, cfg["window_buckets"])
 
 
+def entry_covers_spread_cost(cfg, snap, signal, current, reference, beta):
+    sign = 1 if ratio_side(signal.direction) == "short_ratio" else -1
+    boundary = reference[0] + sign * cfg.get("z_close", .35) * reference[1]
+    ratio = cfg["method"] == "ratio"
+    if (ratio and boundary <= 0) or (current - boundary) * sign <= 0:
+        return False
+    distance = log(current / boundary) if ratio else current - boundary
+    relative_spreads = []
+    for name in (snap.base, snap.quote):
+        asset = snap.metadata["assets"][name]
+        bid, ask = float(asset["bid"]), float(asset["ask"])
+        relative_spreads.append((ask - bid) / ((ask + bid) / 2))
+    cost = relative_spreads[0] + beta * relative_spreads[1]
+    if sign * distance > cost:
+        return True
+    logger.info("%s ENTRY filtered by spread cost: reversion=%.3f bps round_trip=%.3f bps",
+                cfg["label"], sign * distance * 10000, cost * 10000)
+    return False
+
+
 def run_pair(cfg, state, notifier, force=False):
     ident, now = cfg["id"], utc_now()
+    shadow = cfg.get("shadow_mode", False)
     history = cfg.get("_market_history")
     observation = history.begin(cfg, now) if history is not None else None
-    pending_entries = state.data.setdefault("pending_entries", {})
+    pending_entries = {} if shadow else state.data.setdefault("pending_entries", {})
     quality = state.data.setdefault("quality", {}).setdefault(ident, {})
-    position = state.shadow_position(ident)
+    position = state.shadow_position(ident, simulated=shadow)
+    timed_out = False
     scheduled_open = cfg["_calendar"].pair_is_open(cfg["legs"], now)
     if observation is not None:
         observation["scheduled_open"] = scheduled_open
     if position:
         advance_pair_clock(cfg, position, now)
-        state.set_shadow_position(ident, position)
+        state.set_shadow_position(ident, position, simulated=shadow)
         hours = pair_trading_hours(cfg, position, now)
         always = all(leg["session"] == "always" for leg in cfg["legs"].values())
         limit = cfg.get("max_holding_hours", 72) if always else cfg.get("max_holding_trading_hours", 46)
-        if send_timeout(cfg, position, state, notifier):
+        timed_out = send_timeout(cfg, position, state, notifier)
+        if timed_out:
             if observation is not None:
                 observation["reason"] = "natural_timeout"
-            return
+            if not shadow:
+                return
+            position = None
     if observation is not None:
         observation["status"] = "fetching"
     try:
@@ -1084,7 +1112,7 @@ def run_pair(cfg, state, notifier, force=False):
             quality["closed"] = True
             if position and hours >= limit:
                 position["deferred_close"] = True
-                state.set_shadow_position(ident, position)
+                state.set_shadow_position(ident, position, simulated=shadow)
             pair_summary(cfg, "CLOSED_OR_NO_QUOTE", position=position)
             return
         raise
@@ -1117,19 +1145,7 @@ def run_pair(cfg, state, notifier, force=False):
     calc = cfg["_calc"]
     prev_z = cfg.get("_prev_z")
     pending = pending_entries.pop(ident, None)
-    if position:
-        pending = None
     if candidate:
-        anchor = quality.get("checked_bucket", previous.get("bucket"))
-        missing, closed = cfg["_calendar"].gap(cfg["legs"], anchor, bucket, interval) if anchor is not None else (0, False)
-        observed_closed = quality.pop("closed", False)
-        if closed or observed_closed:
-            quality["grace"] = cfg.get("reopen_grace_buckets", 2)
-        if missing and missing + 1 > cfg.get("max_open_gap_buckets", 3):
-            logger.info("%s open sample gap; reset statistics", cfg["label"])
-            calc = cfg["_calc"] = SpreadCalculator(cfg["window_buckets"], cfg.get("z_vol_window", 20),
-                                                   method=cfg["method"], beta=cfg.get("beta"))
-            cfg["_prev_z"], prev_z, pending = None, None, None
         stale = False
         new_bucket = quality.get("checked_bucket") != bucket
         if new_bucket or quality.get("stale"):
@@ -1143,22 +1159,29 @@ def run_pair(cfg, state, notifier, force=False):
                 stale |= cfg.get("flat_buckets", 3) > 0 and leg["flat_count"] >= cfg.get("flat_buckets", 3)
             quality["checked_bucket"] = bucket
             quality["stale"] = stale
-        if quality.get("stale"):
-            if observation is not None:
-                observation.update(status="stale", reason="flat quote buckets")
-            pair_summary(cfg, "STALE", position=position)
-            return
-    elif quality.get("stale"):
+    flat_quote = quality.get("stale", False)
+    if flat_quote:
         if observation is not None:
             observation.update(status="stale", reason="flat quote buckets")
-        pair_summary(cfg, "STALE", position=position)
-        return
-    cfg["_last_valid_quote"] = min(timestamps)
+    else:
+        cfg["_last_valid_quote"] = min(timestamps)
     if position:
         cfg["_clock_open"] = True
         cfg["_clock_override"] = not scheduled_open
-        state.set_shadow_position(ident, position)
-    if candidate:
+        state.set_shadow_position(ident, position, simulated=shadow)
+    if flat_quote:
+        z = None
+    elif candidate:
+        anchor = previous.get("bucket")
+        missing, closed = cfg["_calendar"].gap(cfg["legs"], anchor, bucket, interval) if anchor is not None else (0, False)
+        observed_closed = quality.pop("closed", False)
+        if closed or observed_closed:
+            quality["grace"] = cfg.get("reopen_grace_buckets", 2)
+        if missing and missing + 1 > cfg.get("max_open_gap_buckets", 3):
+            logger.info("%s open sample gap; reset statistics", cfg["label"])
+            calc = cfg["_calc"] = SpreadCalculator(cfg["window_buckets"], cfg.get("z_vol_window", 20),
+                                                   method=cfg["method"], beta=cfg.get("beta"))
+            cfg["_prev_z"], prev_z = None, None
         beta = calc.current_beta(bucket)
         values = calc.values(beta, bucket)
         previous_spread = values[-1] if values else None
@@ -1177,21 +1200,20 @@ def run_pair(cfg, state, notifier, force=False):
         z, reference, beta = calc.evaluate(snap.base_price, snap.quote_price, bucket=bucket)
         previous_spread, grace = None, quality.get("grace", 0) > 0
     ages = " / ".join(f"{now.timestamp() - t:.0f}s" for t in timestamps)
-    pair_summary(cfg, "OPEN", ages, position=position)
+    pair_summary(cfg, "STALE" if flat_quote else "OPEN", ages, position=position)
     close = pair_close_signal(cfg, snap, position, z)
     if close:
         key = f"{ident}:{close.direction}:CLOSE"
-        if cfg.get("shadow_mode"):
-            logger.info("SHADOW %s", format_pair_message(cfg, snap, z, close))
-        elif force or state.should_send(key, cfg.get("close_cooldown_sec", 300)):
-            if notifier.send(format_pair_message(cfg, snap, z, close)):
-                state.mark_sent(key)
-                state.mark_sent(entry_cooldown_key(cfg, position["direction"]))
-                state.clear_shadow_position(ident)
-                logger.info("%s CLOSE delivered pair=%s entry_time=%s direction=%s quote_times=%s "
+        if force or state.should_send(key, cfg.get("close_cooldown_sec", 300), simulated=shadow):
+            if shadow or notifier.send(format_pair_message(cfg, snap, z, close)):
+                state.mark_sent(key, simulated=shadow)
+                state.mark_sent(entry_cooldown_key(cfg, position["direction"]), simulated=shadow)
+                state.clear_shadow_position(ident, simulated=shadow)
+                logger.info("%s %s pair=%s entry_time=%s direction=%s quote_times=%s "
                             "tracked_seconds=%.3f wall_hours=%.6f scheduled_hours=%.6f "
                             "reference_z=%s move_bps=%.6f reason=%s",
-                            cfg["label"], ident, position["entry_time"], position["direction"], timestamps,
+                            cfg["label"], "SHADOW CLOSE" if shadow else "CLOSE delivered",
+                            ident, position["entry_time"], position["direction"], timestamps,
                             close.details["holding_hours"] * 3600, close.details["wall_hours"],
                             close.details["scheduled_hours"], close.details.get("reference_z"),
                             close.details["move_bps"], close.reason)
@@ -1199,7 +1221,7 @@ def run_pair(cfg, state, notifier, force=False):
                 logger.warning("%s CLOSE delivery failed pair=%s entry_time=%s; retaining tracking for retry",
                                cfg["label"], ident, position["entry_time"])
         return
-    if position or grace:
+    if flat_quote or position or grace or timed_out:
         return
     z_vol = calc.z_volatility
     if not candidate:
@@ -1218,33 +1240,34 @@ def run_pair(cfg, state, notifier, force=False):
         return
     if cfg.get("entry_require_cross") and (previous_spread is None or (current - previous_spread) * (current - reference[0]) >= 0):
         return
+    if not entry_covers_spread_cost(cfg, snap, signal, current, reference, beta):
+        return
     signal.details.update(method=cfg["method"], beta=beta, spread=current,
                           reference_mean=reference[0], reference_std=reference[1])
-    if cfg.get("shadow_mode"):
-        logger.info("SHADOW %s", format_pair_message(cfg, snap, z, signal))
-        return
     key = entry_cooldown_key(cfg, signal.direction)
-    if not force and not state.should_send(key, cfg.get("cooldown_sec", 1800)):
+    if not force and not state.should_send(key, cfg.get("cooldown_sec", 1800), simulated=shadow):
         return
-    pending_entries[ident] = {**signal.details, "direction": signal.direction,
-        "quote_time": min(timestamps) if candidate else pending["quote_time"],
-        "prev_z": prev_z, "z_vol": z_vol, "previous_spread": previous_spread}
-    state.save()
-    if notifier.send(format_pair_message(cfg, snap, z, signal)):
+    if not shadow:
+        pending_entries[ident] = {**signal.details, "direction": signal.direction,
+            "quote_time": min(timestamps) if candidate else pending["quote_time"],
+            "prev_z": prev_z, "z_vol": z_vol, "previous_spread": previous_spread}
+        state.save()
+    if shadow or notifier.send(format_pair_message(cfg, snap, z, signal)):
         pending_entries.pop(ident, None)
-        state.mark_sent(key)
+        state.mark_sent(key, simulated=shadow)
         entry_time = utc_now().isoformat()
         if cfg.get("shadow_position_enabled", True):
             state.set_shadow_position(ident, {
                 **signal.details, "direction": signal.direction, "ratio_side": ratio_side(signal.direction),
                 "entry_spread": current, "entry_ratio": snap.ratio, "entry_z": z,
                 "reference_z_close": cfg.get("z_close", .35), "entry_time": entry_time,
-                "trading_seconds": 0.0, "clock_time": utc_now().isoformat()})
+                "trading_seconds": 0.0, "clock_time": utc_now().isoformat()}, simulated=shadow)
             cfg["_clock_open"] = True
             cfg["_clock_override"] = not scheduled_open
-        logger.info("%s ENTRY delivered pair=%s entry_time=%s direction=%s quote_times=%s "
+        logger.info("%s %s pair=%s entry_time=%s direction=%s quote_times=%s "
                     "method=%s beta=%.6g spread=%.8f mean=%.8f std=%.8f",
-                    cfg["label"], ident, entry_time, signal.direction, timestamps,
+                    cfg["label"], "SHADOW ENTRY" if shadow else "ENTRY delivered",
+                    ident, entry_time, signal.direction, timestamps,
                     cfg["method"], beta, current, reference[0], reference[1])
         state.save()
     else:
@@ -1289,6 +1312,8 @@ def run_once(monitors: list[dict[str, Any]], state: AlertState, notifier: Telegr
                 continue
             # Track valid intrabucket quotes too, independently of statistical sampling.
             latest_quotes[cfg["id"]] = timestamps
+            cfg["_last_valid_quote"] = min(timestamps)
+            cfg["_status"] = "OPEN"
             pending = pending_entries.pop(cfg["id"], None)
             accepted = accept_sample(cfg, snap, timestamps, state)
             calc: ZScoreCalculator = cfg["_calc"]
@@ -1378,7 +1403,8 @@ def run_once(monitors: list[dict[str, Any]], state: AlertState, notifier: Telegr
                                      and isinstance(source, VariationalV2Source) and not source._request_attempted)
             cfg["_cycle_error_reason"] = (source.last_error if cfg["_cycle_waiting"] else None) or str(exc)
             if "legs" in cfg:
-                pair_summary(cfg, f"DATA_ERROR ({exc})", position=state.shadow_position(cfg["id"]))
+                position = state.shadow_position(cfg["id"], simulated=cfg.get("shadow_mode", False))
+                pair_summary(cfg, f"DATA_ERROR ({exc})", position=position)
             else:
                 logger.warning("%s market data rejected: %s; will retry", cfg["label"], exc)
         except requests.RequestException as exc:
@@ -1401,9 +1427,10 @@ class BotHealth:
         self.data = state.data.setdefault("health", {})
         self.failures = 0
         self.previous_time = None
-        self.last_quote = None
-        self.open_without_quote = 0.0
+        self.last_quote = {}
+        self.open_without_quote = {}
         self.degraded = False
+        self.degraded_pairs = set()
 
     def _send(self, notifier, message):
         try:
@@ -1424,44 +1451,55 @@ class BotHealth:
             self.failures += 1
         elif not errors:
             self.failures = 0
-        quotes = [cfg["_last_valid_quote"] for cfg in live if cfg.get("_last_valid_quote") is not None]
-        latest = max(quotes) if quotes else None
-        if latest is not None and (self.last_quote is None or latest > self.last_quote):
-            self.last_quote = latest
-            self.open_without_quote = 0
-        elif self.previous_time is not None:
-            durations = [cfg["_calendar"].open_seconds(cfg["legs"], self.previous_time, now)
-                         if "legs" in cfg else (now - self.previous_time).total_seconds() for cfg in live]
-            self.open_without_quote += max(durations, default=0)
+        for cfg in live:
+            ident = cfg["id"]
+            latest, previous = cfg.get("_last_valid_quote"), self.last_quote.get(ident)
+            if latest is not None and (previous is None or latest > previous):
+                self.last_quote[ident] = latest
+                self.open_without_quote[ident] = 0.0
+            elif self.previous_time is not None:
+                elapsed = (cfg["_calendar"].open_seconds(cfg["legs"], self.previous_time, now)
+                           if "legs" in cfg else (now - self.previous_time).total_seconds())
+                self.open_without_quote[ident] = self.open_without_quote.get(ident, 0.0) + elapsed
         self.previous_time = now
-        due = self.failures >= 5 or (bool(opened) and self.open_without_quote >= 1800)
+        stalled = {cfg["id"]: self.open_without_quote.get(cfg["id"], 0.0) for cfg in opened
+                   if self.open_without_quote.get(cfg["id"], 0.0) >= 1800}
+        due = self.failures >= 5 or bool(stalled)
         if due and now.timestamp() - self.data.get("degraded_sent", 0) >= 6 * 3600:
             reasons = []
-            for cfg in errors or (opened if not cycle_failed else []):
-                reason = cfg.get("_cycle_error_reason") or cfg.get("_status", "未取得有效报价")
+            affected = {cfg["id"] for cfg in errors} | stalled.keys()
+            for cfg in live:
+                ident = cfg["id"]
+                if ident not in affected:
+                    continue
+                reason = cfg.get("_cycle_error_reason") or cfg.get("_status") or "未取得有效报价"
                 if "rate limited" in reason:
                     reason = "行情接口限流（HTTP 429）"
                 if cfg.get("_cycle_waiting"):
                     reason += "，退避等待中"
+                if ident in stalled:
+                    reason += f"，开市未更新有效报价 {stalled[ident] / 60:.1f} 分钟"
                 reasons.append(f"{cfg['label']}：{reason}")
             if cycle_failed:
                 reasons.append("轮询或历史存储异常，请检查日志")
             message = (f"⚠️ bot degraded：连续失败 {self.failures} 次（退避等待不累计）\n"
                        f"原因：{'；'.join(reasons)}\n"
-                       f"开市未更新有效报价 {self.open_without_quote / 60:.1f} 分钟｜"
                        f"{now.astimezone(BEIJING):%Y-%m-%d %H:%M:%S} 北京时间")
             if self._send(notifier, message):
                 self.data["degraded_sent"] = now.timestamp()
                 self.degraded = True
-        if self.degraded and not cycle_failed and not errors and opened and all(
-                not cfg.get("_cycle_error") and cfg.get("_status") == "OPEN"
+                self.degraded_pairs = affected
+        recovery = [cfg for cfg in live if cfg["id"] in self.degraded_pairs] if self.degraded_pairs else opened
+        if self.degraded and not cycle_failed and not errors and recovery and all(
+                cfg in opened and not cfg.get("_cycle_error") and cfg.get("_status") == "OPEN"
                 and cfg.get("_last_valid_quote") is not None
                 and 0 <= now.timestamp() - cfg["_last_valid_quote"] <= cfg.get("max_quote_age_sec", 120)
-                for cfg in opened):
-            message = (f"✅ 行情恢复｜{'、'.join(cfg['label'] for cfg in opened)}\n"
+                for cfg in recovery):
+            message = (f"✅ 行情恢复｜{'、'.join(cfg['label'] for cfg in recovery)}\n"
                        f"已重新取得有效报价｜{now.astimezone(BEIJING):%Y-%m-%d %H:%M:%S} 北京时间")
             if self._send(notifier, message):
                 self.degraded = False
+                self.degraded_pairs.clear()
         local = now.astimezone(BEIJING)
         day = local.date().isoformat()
         if local.hour >= 9 and self.data.get("heartbeat_day") != day:
@@ -1470,7 +1508,8 @@ class BotHealth:
                 age = now.timestamp() - cfg["_last_valid_quote"] if cfg.get("_last_valid_quote") is not None else None
                 age_text = f"{age:.0f}s" if age is not None else "N/A"
                 status = cfg.get("_status", "N/A")
-                tracking = "跟踪中" if self.state.shadow_position(cfg["id"]) else "无跟踪"
+                position = self.state.shadow_position(cfg["id"], simulated=cfg.get("shadow_mode", False))
+                tracking = "跟踪中" if position else "无跟踪"
                 lines.append(f"{cfg['label']}：窗口 {cfg['_calc'].count}/{cfg.get('window_buckets', cfg.get('window_size'))}；"
                              f"最后报价 age {age_text}；{status}；{tracking}")
             if self._send(notifier, "\n".join(lines)):

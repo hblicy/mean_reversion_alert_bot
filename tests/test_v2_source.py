@@ -87,6 +87,18 @@ class V2SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contract_type"):
             source.validate_legs({"a": {"ticker": "US30-SWAP", "contract_type": "perpetual"}})
 
+    def test_disabled_missing_ticker_does_not_block_enabled_monitors(self):
+        from test_configured_pairs import CFG
+        cfg = copy.deepcopy(CFG)
+        disabled = dict(cfg, id="disabled", enabled=False)
+        source, session = self.source([listing(leg["ticker"]) for leg in cfg["legs"].values()])
+        disabled["legs"] = dict(cfg["legs"], a=dict(cfg["legs"]["a"], ticker="DELISTED-SWAP"))
+        state = bot.AlertState(Path("unused_state.json"))
+        with patch.dict(bot.SOURCES, {"variational_v2": lambda: source}):
+            monitors = bot.init_monitors({"pairs": [disabled, cfg]}, state)
+        self.assertEqual([monitor["id"] for monitor in monitors], [cfg["id"]])
+        session.get.assert_called_once()
+
     def test_config_only_new_pair_runs_through_real_adapter(self):
         from test_configured_pairs import CFG
         cfg = copy.deepcopy(CFG)

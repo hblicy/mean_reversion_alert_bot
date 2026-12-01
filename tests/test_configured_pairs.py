@@ -82,11 +82,85 @@ class ConfiguredPairTests(unittest.TestCase):
             self.cycle(130, now=NOW + timedelta(minutes=40))
         self.assertTrue(any("SHADOW" in line for line in logs.output))
         self.notifier.send.assert_not_called()
+        self.assertIsNotNone(self.state.shadow_position("custom", simulated=True))
+        self.assertIsNone(self.state.shadow_position("custom"))
+
+    def test_shadow_closes_and_keeps_same_direction_cooldown_after_restart(self):
+        cfg = dict(CFG, shadow_mode=True, cooldown_sec=3600)
+        self.cfg = self.init(cfg)
+        self.warm()
+        start = NOW + timedelta(minutes=30)
+        self.cycle(110, now=start)
+        self.state = bot.AlertState(self.state.path)
+        self.cfg = self.init(cfg)
+        with self.assertLogs(bot.logger, level="INFO") as logs:
+            self.cycle(100, now=start + timedelta(seconds=30))
+        self.assertEqual(sum("SHADOW" in line and "CLOSE" in line for line in logs.output), 1)
+        self.assertIsNone(self.state.shadow_position("custom", simulated=True))
+        self.cycle(125, now=start + timedelta(minutes=10))
+        self.assertIsNone(self.state.shadow_position("custom", simulated=True))
+        self.assertNotIn(bot.entry_cooldown_key(CFG, "short_a_long_b"), self.state.data["alerts"])
+        self.notifier.send.assert_not_called()
+
+    def test_switching_to_live_ignores_simulated_position(self):
+        self.cfg = self.init(dict(CFG, shadow_mode=True))
+        self.warm()
+        start = NOW + timedelta(minutes=30)
+        self.cycle(110, now=start)
+        self.state = bot.AlertState(self.state.path)
+        self.cfg = self.init(CFG)
+        self.cycle(100, now=start + timedelta(seconds=30))
+        self.assertIsNotNone(self.state.shadow_position("custom", simulated=True))
+        self.assertIsNone(self.state.shadow_position("custom"))
+        self.notifier.send.assert_not_called()
+
+    def test_entry_requires_space_to_frozen_band_after_weighted_bbo_cost(self):
+        for method in ("ratio", "log_ratio", "beta_spread"):
+            for z_direction in (-1, 1):
+                with self.subTest(method=method, direction=z_direction):
+                    self.state.data = {"history": {}, "alerts": {}}
+                    self.notifier.send.reset_mock()
+                    self.cfg = self.init(dict(CFG, method=method))
+                    for i, price in enumerate((100, 100.05, 99.95)):
+                        self.cycle(price, now=NOW + timedelta(minutes=10 * i))
+                    now = NOW + timedelta(minutes=30)
+                    self.clock.return_value = now
+                    snap = quote(100 + z_direction * .2, now=now)
+                    snap.metadata["assets"]["B"].update(bid=99.5, ask=100.5, base_spread_bps=0)
+                    self.source.snapshot.return_value = snap
+                    bot.run_once([self.cfg], self.state, self.notifier)
+                    self.notifier.send.assert_not_called()
+                    self.assertIsNone(self.state.shadow_position("custom"))
+
+    def test_weighted_cost_is_rechecked_on_entry_delivery_retry(self):
+        for i, price in enumerate((100, 100.05, 99.95)):
+            self.cycle(price, now=NOW + timedelta(minutes=10 * i))
+        self.notifier.send.return_value = False
+        start = NOW + timedelta(minutes=30)
+        for seconds, half_spread in ((0, .14), (30, .5)):
+            now = start + timedelta(seconds=seconds)
+            self.clock.return_value = now
+            snap = quote(100.2, now=now)
+            snap.metadata["assets"]["B"].update(bid=100 - half_spread, ask=100 + half_spread)
+            self.source.snapshot.return_value = snap
+            bot.run_once([self.cfg], self.state, self.notifier)
+        self.notifier.send.assert_called_once()
+        self.assertNotIn("custom", self.state.data["pending_entries"])
         self.assertIsNone(self.state.shadow_position("custom"))
 
     def test_open_gap_40_minutes_resets(self):
         self.warm()
         self.cycle(103, now=NOW + timedelta(minutes=60))
+        self.assertEqual(self.cfg["_calc"].count, 1)
+
+    def test_checked_in_eth_btc_gap_keeps_one_hour_and_resets_after_it(self):
+        config = bot.load_config(bot.DEFAULT_CONFIG)
+        eth_btc = next(pair for pair in config["pairs"] if pair["id"] == "btc_eth_variational")
+        self.cfg = self.init(dict(CFG, max_open_gap_buckets=eth_btc["max_open_gap_buckets"]))
+        self.warm()
+        self.cycle(103, now=NOW + timedelta(minutes=80))
+        self.assertEqual(self.cfg["_calc"].count, 3)
+        self.cycle(104, now=NOW + timedelta(minutes=150))
         self.assertEqual(self.cfg["_calc"].count, 1)
 
     def test_daily_break_preserves_window_and_graces_two_buckets(self):
@@ -104,7 +178,7 @@ class ConfiguredPairTests(unittest.TestCase):
         self.cycle(200, now=start + timedelta(minutes=110))
         self.assertEqual(self.notifier.send.call_count, 1)
 
-    def test_flat_leg_is_stale_without_window_reset(self):
+    def test_flat_leg_keeps_window_until_recovery_then_resets_after_long_gap(self):
         self.cfg["flat_buckets"] = 3
         for i in range(8):
             self.cycle(100, 100 + i, NOW + timedelta(minutes=10 * i))
@@ -112,7 +186,28 @@ class ConfiguredPairTests(unittest.TestCase):
         self.assertEqual(self.cfg["_status"], "STALE")
         self.notifier.send.assert_not_called()
         self.cycle(101, 110, NOW + timedelta(minutes=80))
-        self.assertEqual(self.cfg["_calc"].count, 3)
+        self.assertEqual(self.cfg["_calc"].count, 1)
+        self.assertIsNone(self.cfg["_prev_z"])
+
+    def test_frozen_close_and_trading_clock_remain_active_with_flat_quotes(self):
+        for price, reason in ((117, "风险提醒"), (100, "固定均值")):
+            with self.subTest(reason=reason):
+                self.state.data = {"history": {}, "alerts": {}}
+                self.notifier.send.reset_mock()
+                self.cfg = self.init(dict(CFG, method="ratio", flat_buckets=3, risk_max_reference_z=5.5))
+                self.state.set_shadow_position("custom", {
+                    "direction": "short_a_long_b", "ratio_side": "short_ratio", "method": "ratio", "beta": 1.,
+                    "entry_spread": 1.11, "entry_time": NOW.isoformat(),
+                    "reference_mean": 1., "reference_std": .03, "reference_z_close": .5})
+                for i, a in enumerate((110, 111, 112, 113, price)):
+                    self.cycle(a, now=NOW + timedelta(minutes=10 * i))
+                    if i == 3:
+                        self.assertEqual(self.state.shadow_position("custom")["trading_seconds"], 1800)
+                self.assertEqual(self.cfg["_status"], "STALE")
+                self.assertEqual(self.cfg["_calc"].count, 2)
+                self.assertIsNone(self.state.shadow_position("custom"))
+                self.notifier.send.assert_called_once()
+                self.assertIn(reason, self.notifier.send.call_args.args[0])
 
     def test_flat_recovery_can_close_in_the_same_bucket(self):
         self.cfg = self.init(dict(CFG, method="ratio", flat_buckets=3))
@@ -670,19 +765,22 @@ class ConfiguredPairTests(unittest.TestCase):
         self.assertEqual(self.notifier.send.call_count, 2)
         self.assertIn(bot.entry_cooldown_key(cfg, "short_a_long_b"), self.state.data["alerts"])
 
-    def test_shadow_wall_timeout_keeps_tracking_without_sending(self):
+    def test_shadow_wall_timeout_clears_tracking_and_keeps_sampling_without_sending(self):
         self.cfg.update(max_holding_hours=48, shadow_mode=True)
         due = NOW + timedelta(hours=48)
         self.state.set_shadow_position("custom", {
             "direction": "short_a_long_b", "ratio_side": "short_ratio", "method": "beta_spread", "beta": .5,
-            "entry_time": NOW.isoformat(), "clock_time": due.isoformat(), "trading_seconds": 0})
+            "entry_time": NOW.isoformat(), "clock_time": due.isoformat(), "trading_seconds": 0}, simulated=True)
+        live_position = self.state.shadow_position("custom", simulated=True)
+        self.state.set_shadow_position("custom", live_position)
         self.clock.return_value = due
         with self.assertLogs(bot.logger, level="INFO") as logs:
             bot.run_once([self.cfg], self.state, self.notifier)
         self.assertTrue(any("SHADOW" in line and "timeout" in line for line in logs.output))
         self.notifier.send.assert_not_called()
-        self.source.snapshot.assert_not_called()
-        self.assertIsNotNone(self.state.shadow_position("custom"))
+        self.source.snapshot.assert_called_once()
+        self.assertIsNone(self.state.shadow_position("custom", simulated=True))
+        self.assertEqual(self.state.shadow_position("custom"), live_position)
 
     def test_restart_discards_persisted_session_override(self):
         sunday = datetime(2026, 10, 25, 22, tzinfo=timezone.utc)
@@ -700,11 +798,11 @@ class ConfiguredPairTests(unittest.TestCase):
                 self.cycle(100, now=tuesday)
                 position = self.state.shadow_position("custom")
                 self.assertIsNotNone(position)
-                self.assertEqual(position["trading_seconds"], 39 * 3600)
+                self.assertEqual(position["trading_seconds"], 45 * 3600)
         self.notifier.send.assert_not_called()
 
     def test_live_session_override_counts_only_observed_short_intervals(self):
-        sunday = datetime(2026, 10, 25, 22, tzinfo=timezone.utc)
+        sunday = datetime(2026, 10, 25, 21, tzinfo=timezone.utc)
         self.state.set_shadow_position("custom", {
             "direction": "short_a_long_b", "ratio_side": "short_ratio", "method": "beta_spread", "beta": .5,
             "entry_ratio": 1., "entry_spread": math.log(100) * .5, "entry_time": sunday.isoformat()})
@@ -713,7 +811,7 @@ class ConfiguredPairTests(unittest.TestCase):
         self.assertEqual(self.state.shadow_position("custom")["trading_seconds"], 30)
         self.cycle(100, now=datetime(2026, 10, 27, 20, tzinfo=timezone.utc))
         self.assertIsNotNone(self.state.shadow_position("custom"))
-        self.assertEqual(self.state.shadow_position("custom")["trading_seconds"], 39 * 3600 + 30)
+        self.assertEqual(self.state.shadow_position("custom")["trading_seconds"], 45 * 3600 + 30)
 
     def test_legacy_close_cooldown_blocks_generic_entry(self):
         cfg = dict(CFG, method="ratio", cooldown_sec=1800)

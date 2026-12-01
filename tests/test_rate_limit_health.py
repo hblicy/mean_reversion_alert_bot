@@ -141,7 +141,7 @@ class RateLimitHealthTests(unittest.TestCase):
             self.tick(seconds, start=closed)
         self.assertEqual(self.session.get.call_count, 5)
         self.assertEqual(self.health.failures, 0)
-        self.assertEqual(self.health.open_without_quote, 0)
+        self.assertEqual(self.health.open_without_quote[self.cfg["id"]], 0)
         self.notifier.send.assert_not_called()
 
     def test_runtime_failures_still_alert_during_scheduled_close(self):
