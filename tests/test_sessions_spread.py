@@ -31,7 +31,7 @@ class SessionTests(unittest.TestCase):
 
     def test_only_open_missing_buckets_count(self):
         start = datetime(2026, 10, 23, 20, 50, tzinfo=UTC)
-        end = datetime(2026, 10, 26, 4, tzinfo=UTC)
+        end = datetime(2026, 10, 25, 22, tzinfo=UTC)
         self.assertEqual(self.calendar.gap(LEGS, int(start.timestamp() // 600), int(end.timestamp() // 600), 600), (0, True))
         end = start + timedelta(minutes=40)
         self.assertEqual(self.calendar.gap(LEGS, int(start.timestamp() // 600), int(end.timestamp() // 600), 600), (0, True))
@@ -39,7 +39,19 @@ class SessionTests(unittest.TestCase):
     def test_trading_time_excludes_break_and_weekend(self):
         start = datetime(2026, 10, 23, 20, tzinfo=UTC)
         end = datetime(2026, 10, 26, 5, tzinfo=UTC)
-        self.assertEqual(self.calendar.open_seconds(LEGS, start, end), 2 * 3600)
+        self.assertEqual(self.calendar.open_seconds(LEGS, start, end), 8 * 3600)
+
+    def test_sunday_gap_and_clock_follow_evening_reopen_in_both_timezones(self):
+        for reopen in (datetime(2026, 10, 25, 22, tzinfo=UTC), datetime(2026, 11, 1, 23, tzinfo=UTC)):
+            for session in ("us_index_swap", "us_metals_swap"):
+                cal = SessionCalendar({session: [["00:00", "17:00"], ["18:00", "24:00"]]})
+                legs = {key: {"session": session} for key in ("a", "b")}
+                self.assertFalse(cal.pair_is_open(legs, reopen - timedelta(seconds=1)))
+                self.assertTrue(cal.pair_is_open(legs, reopen))
+                after = reopen + timedelta(minutes=40)
+                self.assertEqual(cal.gap(legs, int(reopen.timestamp() // 600), int(after.timestamp() // 600), 600),
+                                 (3, False))
+                self.assertEqual(cal.open_seconds(legs, reopen, after), 2400)
 
     def test_pair_session_intersection(self):
         cal = SessionCalendar({"early": [["09:00", "12:00"]], "late": [["11:00", "14:00"]]})

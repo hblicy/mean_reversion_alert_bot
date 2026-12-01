@@ -8,6 +8,7 @@ ET = ZoneInfo("America/New_York")
 BEIJING = ZoneInfo("Asia/Shanghai")
 UTC = timezone.utc
 DEFAULT_SESSIONS = {"us_index_swap": [["00:00", "17:00"], ["18:00", "24:00"]], "holidays": {}}
+US_SWAP_SESSIONS = {"us_index_swap", "us_metals_swap"}
 
 
 def _minutes(value):
@@ -44,12 +45,18 @@ class SessionCalendar:
             return [(midnight.astimezone(UTC), (midnight + timedelta(days=1)).astimezone(UTC))]
         if session_name not in self.windows:
             raise ValueError(f"Unknown session: {session_name}")
-        if day.weekday() >= 5 or day.isoformat() in self.holidays.get(session_name, []):
+        weekday = day.weekday()
+        if (weekday == 5 or (weekday == 6 and session_name not in US_SWAP_SESSIONS)
+                or day.isoformat() in self.holidays.get(session_name, [])):
             return []
+        windows = self.windows[session_name]
+        if weekday == 6:
+            windows = [(max(start, 18 * 60), end) for start, end in windows if end > 18 * 60]
+        elif weekday == 4 and session_name in US_SWAP_SESSIONS:
+            windows = [(start, min(end, 17 * 60)) for start, end in windows if start < 17 * 60]
         return [((midnight + timedelta(minutes=start)).astimezone(UTC),
                  (midnight + timedelta(minutes=end)).astimezone(UTC))
-                for start, end in self.windows[session_name]
-                if not (session_name == "us_index_swap" and day.weekday() == 4 and start >= 17 * 60)]
+                for start, end in windows]
 
     def is_open(self, session_name, utc_dt):
         if utc_dt.tzinfo is None:

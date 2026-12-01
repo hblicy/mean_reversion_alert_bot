@@ -51,6 +51,31 @@ class OperationsTests(unittest.TestCase):
             health.tick([self.cfg], self.notifier)
         self.assertIn("bot degraded", self.notifier.send.call_args.args[0])
 
+    def test_one_stalled_pair_alerts_and_must_recover_even_with_other_fresh_quotes(self):
+        health = bot.BotHealth(self.state)
+        crypto = dict(self.cfg, id="crypto", label="Crypto", legs={
+            key: dict(leg, session="always") for key, leg in self.cfg["legs"].items()})
+        self.cfg.update(_status="CLOSED_OR_NO_QUOTE", _last_valid_quote=None)
+
+        def tick(minutes):
+            now = NOW + timedelta(minutes=minutes)
+            crypto["_last_valid_quote"] = now.timestamp()
+            with patch("bot.utc_now", return_value=now):
+                health.tick([self.cfg, crypto], self.notifier)
+
+        tick(0)
+        self.notifier.send.reset_mock()
+        tick(30)
+        tick(31)
+        self.notifier.send.assert_called_once()
+        self.assertIn("A/B", self.notifier.send.call_args.args[0])
+        self.assertNotIn("Crypto", self.notifier.send.call_args.args[0])
+        self.cfg.update(_status="OPEN", _last_valid_quote=(NOW + timedelta(minutes=32)).timestamp())
+        tick(32)
+        tick(33)
+        self.assertEqual(self.notifier.send.call_count, 2)
+        self.assertIn("行情恢复｜A/B", self.notifier.send.call_args.args[0])
+
     def test_heartbeat_once_per_beijing_day(self):
         health = bot.BotHealth(self.state)
         with patch("bot.utc_now", return_value=NOW.replace(hour=1)):

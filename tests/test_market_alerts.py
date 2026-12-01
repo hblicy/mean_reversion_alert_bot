@@ -131,6 +131,25 @@ class MarketAlertsTests(unittest.TestCase):
             for field in ("position_size_usd", "market_slippage_tolerance_pct", "close_profit_ratio_pct", "close_on_z_reversion"):
                 self.assertNotIn(field, pair)
 
+    def test_checked_in_config_enables_reviewed_pairs_with_risk_buffer(self):
+        config = bot.load_config(bot.DEFAULT_CONFIG)
+        active = {
+            tuple(leg["ticker"] for leg in pair["legs"].values()): pair
+            for pair in config["pairs"] if pair["enabled"]
+        }
+        self.assertEqual(set(active), {
+            ("ETH-PERP", "BTC-PERP"), ("XAG-SWAP", "XAU-SWAP"),
+            ("US2K-SWAP", "US400-SWAP"), ("US30-SWAP", "US100-SWAP"),
+        })
+        for pair in active.values():
+            self.assertEqual(pair["beta"]["mode"], "rolling_return_ols")
+            self.assertEqual(len(pair["allowed_sides"]), 2)
+            self.assertEqual(pair["entry_max_z"], 3.5)
+            self.assertEqual(pair["risk_max_reference_z"], 5.5)
+            self.assertEqual(pair["max_open_gap_buckets"], 6)
+            self.assertEqual(pair["max_quote_age_sec"], 150)
+            self.assertEqual(pair["max_quote_skew_sec"], 75)
+
     def test_funding_garbage_in_api_response_is_ignored(self):
         source = bot.VariationalMetadataSource()
         source._listing = lambda ticker: {
